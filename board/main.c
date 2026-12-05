@@ -243,9 +243,11 @@ static void tick_handler(void) {
       check_option_bytes();
 
       // set ignition_can to false after 2s of no CAN seen
+      // BluePilot: ignition_can_only (the 2025-26 F-150) is not cleared here: CAN alone decides ignition on that truck
+      // until the panda resets, through bus silence too. Its BCM can stop sending after Off while the harness line stays
+      // high for about 180 s, and the line must never count as ignition again then
       if (ignition_can_cnt > 2U) {
         ignition_can = false;
-        ignition_can_only = false;
       }
 
       // on to the next one
