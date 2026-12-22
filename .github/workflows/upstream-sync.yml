@@ -16,7 +16,8 @@
 # the PR's code: a comment runs the default branch's copy of this file, an opened PR its base branch's copy, and both check out
 # that branch's .github only. Three jobs, so the review (a model reading upstream diffs) never shares a runner with the App's
 # write token:
-#   sync   - App token: `master`, the pointer branch, the PRs; or the checks on a review request. Never runs the model.
+#   sync   - App token: `master`, the pointer branch, the PRs; or the checks on a review request. Never runs the model. Starts
+#            bpx sync when a hand merge brought the pin in (a second App token, for BluePilotDev/bluepilot).
 #   review - the review token only, no App token: bp_sync.py puts every diff in the prompt, and the model gets no tools at
 #            all, so it can read nothing on the runner (the token included). It writes the review text and whether its
 #            prompt was cut (a truncated diff or a file left out: such a review can't clear a merge) to an artifact.
@@ -86,10 +87,21 @@ jobs:
       with:
         app-id: ${{ secrets.SYNC_APP_ID }}
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+    # starting bpx sync after a hand merge of a resolve: a second token, for that one dispatch (never on a proof run)
+    - uses: actions/create-github-app-token@v2
+      id: bpx
+      if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.target
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        owner: BluePilotDev
+        repositories: bluepilot
+        permission-contents: write  # all a repository_dispatch needs
     - name: Sync
       id: run
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
+        BPX_TOKEN: ${{ steps.bpx.outputs.token }}  # empty on a proof run, a review request or an opened PR
         SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
       run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
 

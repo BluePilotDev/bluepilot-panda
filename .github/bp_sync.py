@@ -485,12 +485,15 @@ def sync(git: Git | None = None) -> int:
   if not git.ok("cat-file", "-e", f"{pin}^{{commit}}"):
     git("fetch", "-q", "--no-tags", UPSTREAM_URL, pin)
   branch = remote_branch(git, t.resolve)
-  if branch and not open_pr(t.resolve, t.name) and (git.is_ancestor(branch, integration) or merged_before(t, branch)):
+  tidied = bool(branch) and not open_pr(t.resolve, t.name) and (git.is_ancestor(branch, integration) or merged_before(t, branch))
+  if tidied:
     gh("api", "-X", "DELETE", f"repos/{REPO}/git/refs/heads/{t.resolve}")  # a person merged its PR (squash too)
     print(f"deleted {t.resolve}: {t.name} has it")
     branch = None
   if git.is_ancestor(pin, integration):
     print(f"{t.name} already contains the pin {pin}")
+    if tidied and not t.test:  # the pin came in by a hand merge: bp-dev needn't wait for the next bp-sunnypilot publish
+      start_bpx()
     stale = open_pr(t.pointer, t.name)  # still open at an older pin: merging it now could put the target past the pin
     if stale:
       gh("pr", "close", stale, "-R", REPO, "--comment", f"Closed by the sync job: `{t.name}` already has the pin `{pin[:8]}`, and this PR's "

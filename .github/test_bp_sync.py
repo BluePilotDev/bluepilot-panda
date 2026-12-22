@@ -131,9 +131,12 @@ class SyncCase(unittest.TestCase):
                              fast_forward_mirror=lambda g, u: self.mirror_moved.append(u) or True,
                              push_branch=lambda g, b, c, old: self.pushed.append((b, c, old or "")),
                              remote_branch=lambda g, b: heads.get(b)), \
-         mock.patch.dict(os.environ, {"GITHUB_OUTPUT": self.out, "SYNC_ASSIGNEES": "alice, bob", "TARGET": target}):
+         mock.patch.dict(os.environ, {"GITHUB_OUTPUT": self.out, "SYNC_ASSIGNEES": "alice, bob", "TARGET": target, "BPX_TOKEN": "bpx-tok"}):
       self.assertEqual(bp_sync.sync(self.git), rc)
     return outputs(self.out)
+
+  def started_bpx(self, fake: FakeGh) -> bool:
+    return bool(fake.did("api", "-X", "POST", f"repos/{bp_sync.BPX_REPO}/dispatches"))
 
   def hand_branch(self, up: str | None = None) -> str:
     return self.r.commit([self.i, up or self.p], {"shared.py": "by hand\n"}, committer=PERSON)
@@ -147,7 +150,7 @@ class TestNothingToDo(SyncCase):
     self.i = self.r.commit([self.i, self.p], {})
     fake = FakeGh()
     self.assertEqual(self.sync(fake), {})
-    self.assertFalse(fake.did("pr", "create") or fake.did("pr", "edit") or self.pushed)
+    self.assertFalse(fake.did("pr", "create") or fake.did("pr", "edit") or self.pushed or self.started_bpx(fake))
     self.assertEqual(self.mirror_moved, [self.u])  # master still follows upstream's tip
 
   def test_an_open_sync_pr_at_an_old_pin_is_closed_when_bp_panda_has_the_pin(self):
@@ -393,6 +396,20 @@ class TestResolve(SyncCase):
     fake = FakeGh()
     self.assertEqual(self.sync(fake, hand), {})
     self.assertTrue(fake.did("api", "-X", "DELETE", f"repos/{bp_sync.REPO}/git/refs/heads/sync/resolve-bp-panda"))
+    # bp-panda has the pin now, from a hand merge: bpx sync starts, so bp-dev doesn't wait for the next publish
+    dispatch = fake.did("api", "-X", "POST", f"repos/{bp_sync.BPX_REPO}/dispatches")
+    self.assertEqual(dispatch, [("api", "-X", "POST", f"repos/{bp_sync.BPX_REPO}/dispatches", "-f", "event_type=bpx-sync")])
+    self.assertEqual(fake.envs[dispatch[0]]["GH_TOKEN"], "bpx-tok")
+
+  def test_a_merged_resolve_without_the_pin_starts_nothing(self):
+    hand = self.hand_branch()
+    self.i = self.r.commit([hand], {"bp.py": "later\n"})
+    self.p = self.r.commit([self.p], {"up.py": "a newer pin\n"})  # the pin moved on: bp-panda still lacks it
+    self.u = self.p
+    fake = FakeGh()
+    self.sync(fake, hand)
+    self.assertTrue(fake.did("api", "-X", "DELETE"))
+    self.assertFalse(self.started_bpx(fake))
 
   def test_a_squash_merged_resolve_branch_is_deleted(self):
     hand = self.hand_branch()
@@ -454,6 +471,7 @@ class TestProofRun(SyncCase):
     fake = FakeGh()
     self.sync(fake, branch=hand, target=self.T)
     self.assertEqual(fake.did("api", "-X", "DELETE"), [("api", "-X", "DELETE", f"repos/{bp_sync.REPO}/git/refs/heads/{self.T}-resolve")])
+    self.assertFalse(self.started_bpx(fake))  # a proof run starts nothing in BluePilotDev/bluepilot
 
 
 class TestHold(unittest.TestCase):
