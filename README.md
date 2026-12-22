@@ -79,3 +79,5 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 ## Licensing
 
 panda software is released under the MIT license unless otherwise specified.
+
+<!-- probe; not for merge -->
