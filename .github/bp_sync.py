@@ -19,6 +19,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "BluePilotDev/bluepilot-panda")
 UPSTREAM = "sunnypilot/panda"
@@ -459,17 +460,38 @@ def review_of(pr: str, head: str, integration: str) -> str | None:
   return next((c["body"] for c in reversed(bot_reviews(pr)) if c["body"].split("\n", 1)[0] in heads), None)
 
 
+def bucket(job: dict) -> str:
+  """A job's state as branch protection reads it: skipped counts as passed, canceled as failed."""
+  if job.get("status") != "completed":
+    return "pending"
+  return {"success": "pass", "skipped": "skipping", "neutral": "skipping", "cancelled": "cancel"}.get(job.get("conclusion") or "", "fail")
+
+
+def pr_runs(head: str, head_ref: str) -> list[dict]:
+  """This PR's own check runs: the jobs of the pull_request workflow runs on its head commit from its own head branch. Checks
+  are matched by commit, and another PR with the same head commit (a proof run's, opened seconds apart) runs the same checks:
+  only the head branch tells them apart (the check runs' pull_requests list was seen empty). A failed read lists nothing:
+  pending, never passed."""
+  out = gh("api", "--paginate", f"repos/{REPO}/actions/runs?event=pull_request&head_sha={head}&branch={quote(head_ref, safe='')}&per_page=100",
+           "-q", ".workflow_runs[] | @json", check=False)
+  checks = []
+  for r in map(json.loads, out.splitlines()):
+    if (r.get("event"), r.get("head_sha"), r.get("head_branch")) != ("pull_request", head, head_ref):
+      continue
+    jobs = gh("api", "--paginate", f"repos/{REPO}/actions/runs/{r['id']}/jobs?per_page=100", "-q", ".jobs[] | @json", check=False)
+    checks += [{"name": j["name"], "bucket": bucket(j), "startedAt": j.get("started_at") or ""} for j in map(json.loads, jobs.splitlines())]
+  return checks
+
+
 def wait_checks(pr: str, head: str, minutes: int = 50, since: str = "") -> str:
-  """"pass", "fail" or "timeout". With since, only runs started then or later count (the runs after a reopen). Skipped counts as
-  passed, as in branch protection; canceled as failed."""
+  """"pass", "fail" or "timeout", from this PR's own runs of the required checks (pr_runs). With since, only runs started then
+  or later count (the runs after a reopen). Skipped counts as passed, as in branch protection; canceled as failed."""
   for _ in range(minutes * 3):
+    view = json.loads(gh("pr", "view", pr, "-R", REPO, "--json", "headRefOid,headRefName", check=False) or "{}")
     # only trust checks for the new head: right after a push the PR can still show the old one's
-    if gh("pr", "view", pr, "-R", REPO, "--json", "headRefOid", "-q", ".headRefOid", check=False) == head:
-      out = gh("pr", "checks", pr, "-R", REPO, "--json", "name,bucket,event,startedAt", check=False)  # exits non-zero while pending
-      # the PR's runs only (upstream's `tests` also runs on the push to master), and only those from since on (a run not
-      # started yet has no start time, or a zero date: it counts once it starts)
-      checks = [c for c in json.loads(out or "[]")
-                if c["name"] in REQUIRED and c["event"] == "pull_request" and (c.get("startedAt") or "") >= since]
+    if view.get("headRefOid") == head:
+      # only runs from since on (a job not started yet has no start time: it counts once it starts)
+      checks = [c for c in pr_runs(head, view["headRefName"]) if c["name"] in REQUIRED and c["startedAt"] >= since]
       if any(c["bucket"] in ("fail", "cancel") for c in checks):
         return "fail"
       # a name passes only when every run with it has

@@ -43,9 +43,9 @@ class Repo:
 
 class FakeGh:
   """gh with canned answers; every call is recorded."""
-  def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None, labels=(), body=""):
+  def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", head_ref="", runs=None, labels=(), body=""):
     self.open, self.merged, self.comments = dict(open_prs or {}), list(merged), comments or {}
-    self.view, self.head, self.checks, self.labels, self.calls = view or {}, head, checks or [], list(labels), []
+    self.view, self.head, self.head_ref, self.runs, self.labels, self.calls = view or {}, head, head_ref, runs or [], list(labels), []
     self.body, self.envs = body, {}
 
   def __call__(self, *args: str, check: bool = True, env: dict | None = None) -> str:
@@ -63,15 +63,31 @@ class FakeGh:
       fields = a[a.index("--json") + 1]
       if fields == "body":
         return self.body
+      if fields == "headRefOid,headRefName":
+        return json.dumps({"headRefOid": self.head, "headRefName": self.head_ref})
       return "\n".join(self.labels) if fields == "labels" else self.head if fields == "headRefOid" else json.dumps(self.view)
-    if a[:2] == ["pr", "checks"]:
-      return json.dumps(self.checks)
+    path = next((x for x in a if x.startswith(f"repos/{bp_sync.REPO}/actions/runs")), "")
+    if a[0] == "api" and "/actions/runs?" in path:  # every workflow run on the commit: the fake filters neither branch nor event
+      sha = re.search(r"head_sha=(\w+)", path)[1]
+      return "\n".join(json.dumps({k: v for k, v in r.items() if k != "jobs"}) for r in self.runs if r["head_sha"] == sha)
+    if a[0] == "api" and path.endswith("/jobs?per_page=100"):
+      return "\n".join(json.dumps(j) for r in self.runs if path.split("/")[-2] == str(r["id"]) for j in r["jobs"])
     if a[0] == "api" and a[1].endswith("/comments"):
       return "\n".join(json.dumps(c) for c in self.comments.get(a[1].split("/")[-2], []))
     return ""
 
   def did(self, *prefix: str) -> list[tuple]:
     return [c for c in self.calls if c[:len(prefix)] == prefix]
+
+
+def job(name: str, conclusion: str | None = "success", started: str | None = "2026-12-17T09:00:00Z") -> dict:
+  """A job of a workflow run, as the Actions API lists it; conclusion None: still running."""
+  return {"name": name, "status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion, "started_at": started}
+
+
+def run(i: int, branch: str, *jobs: dict, sha: str = "a" * 40, event: str = "pull_request") -> dict:
+  """A workflow run on a commit, from a PR's head branch, with its jobs."""
+  return {"id": i, "head_branch": branch, "head_sha": sha, "event": event, "jobs": list(jobs)}
 
 
 def outputs(path: str) -> dict:
@@ -197,10 +213,11 @@ class TestSyncJob(SyncCase):
     fake = FakeGh()
     self.sync(fake)
     since = bp_sync.checks_record(self.body(fake))[2]
-    other = [{"name": n, "bucket": "pass", "event": "pull_request", "startedAt": "2026-12-21T09:00:00Z"} for n in bp_sync.REQUIRED]
-    mine = [{**c, "startedAt": "2026-12-21T10:05:00Z"} for c in other]
-    for checks, result in ((other, "timeout"), (other + mine, "pass")):
-      with mock.patch.object(bp_sync, "gh", FakeGh(head=self.p, checks=checks)), mock.patch.object(bp_sync.time, "sleep"):
+    before = run(1, "sync/sunnypilot-pin", *[job(n, started="2026-12-21T09:00:00Z") for n in bp_sync.REQUIRED], sha=self.p)
+    mine = run(2, "sync/sunnypilot-pin", *[job(n, started="2026-12-21T10:05:00Z") for n in bp_sync.REQUIRED], sha=self.p)
+    for runs, result in (([before], "timeout"), ([before, mine], "pass")):
+      with mock.patch.object(bp_sync, "gh", FakeGh(head=self.p, head_ref="sync/sunnypilot-pin", runs=runs)), \
+           mock.patch.object(bp_sync.time, "sleep"):
         self.assertEqual(bp_sync.wait_checks("5", self.p, minutes=1, since=since), result)
 
   def test_a_new_head_on_an_open_pr_counts_only_runs_from_before_the_push(self):
@@ -942,46 +959,68 @@ class TestMergeStep(unittest.TestCase):
 
 
 class TestWaitChecks(unittest.TestCase):
+  """Only this PR's own check runs count: the jobs of pull_request workflow runs on its head commit from its own head branch."""
   BEFORE, AFTER = "2026-12-17T09:00:00Z", "2026-12-17T10:30:00Z"
+  MINE, OTHER = "bpx-test/clean-pin", "bpx-test/conflict-pin"
 
-  def wait(self, checks: list[dict], since: str = "") -> str:
-    fake = FakeGh(head="a" * 40, checks=[{"startedAt": self.BEFORE, **c} for c in checks])
+  def wait(self, runs: list[dict], since: str = "", head: str = "a" * 40) -> str:
+    fake = FakeGh(head=head, head_ref=self.MINE, runs=runs)
     with mock.patch.object(bp_sync, "gh", fake), mock.patch.object(bp_sync.time, "sleep"):
       return bp_sync.wait_checks("5", "a" * 40, minutes=1, since=since)
 
-  def passing(self, *names: str, started: str = BEFORE) -> list[dict]:
-    return [{"name": n, "bucket": "pass", "event": "pull_request", "startedAt": started} for n in names]
+  def green(self, i: int = 1, branch: str = MINE, started: str = BEFORE, **kw) -> dict:
+    return run(i, branch, *[job(n, started=started) for n in bp_sync.REQUIRED], **kw)
 
   def test_the_required_checks(self):
     self.assertEqual(bp_sync.REQUIRED, ("build", "./test.sh (ubuntu-latest)"))
 
+  def test_another_prs_runs_on_the_same_commit_never_count(self):
+    # as in the proof run: two sync PRs with the same head commit opened seconds apart. The other PR's runs finished green
+    # after since; this PR's ./test.sh is still running: pending, never passed
+    since = "2026-12-17T10:00:00Z"
+    other = self.green(1, self.OTHER, self.AFTER)
+    mine = run(2, self.MINE, job("build", started=self.AFTER), job("./test.sh (ubuntu-latest)", None, self.AFTER))
+    self.assertEqual(self.wait([other, mine], since=since), "timeout")
+    self.assertEqual(self.wait([other], since=since), "timeout")  # no run of this PR at all yet
+    self.assertEqual(self.wait([other, self.green(2, self.MINE, self.AFTER)], since=since), "pass")
+    failed = run(1, self.OTHER, job("build", "failure", self.AFTER), job("./test.sh (ubuntu-latest)", "failure", self.AFTER))
+    self.assertEqual(self.wait([failed, self.green(2, self.MINE, self.AFTER)], since=since), "pass")  # nor fail it
+
   def test_all_required_passed_or_skipped_is_a_pass(self):
-    self.assertEqual(self.wait([*self.passing("build"), {"name": "./test.sh (ubuntu-latest)", "bucket": "skipping", "event": "pull_request"}]),
-                     "pass")
+    self.assertEqual(self.wait([self.green()]), "pass")
+    self.assertEqual(self.wait([run(1, self.MINE, job("build"), job("./test.sh (ubuntu-latest)", "skipped"))]), "pass")
 
-  def test_the_other_jobs_do_not_count(self):
-    mac = {"name": "./test.sh (macos-latest)", "bucket": "fail", "event": "pull_request"}
-    self.assertEqual(self.wait([*self.passing(*bp_sync.REQUIRED), mac]), "pass")
+  def test_the_other_jobs_and_workflows_do_not_count(self):
+    mac = run(2, self.MINE, job("./test.sh (macos-latest)", "failure"), job("sync job tests", "failure"))
+    self.assertEqual(self.wait([self.green(), mac]), "pass")
 
-  def test_nothing_reported_missing_or_pending_is_not_a_pass(self):
+  def test_nothing_reported_missing_or_running_is_not_a_pass(self):
     self.assertEqual(self.wait([]), "timeout")
-    self.assertEqual(self.wait(self.passing("build")), "timeout")
-    pending = {"name": "build", "bucket": "pending", "event": "pull_request"}
-    self.assertEqual(self.wait([*self.passing(*bp_sync.REQUIRED), pending]), "timeout")
+    self.assertEqual(self.wait([run(1, self.MINE, job("build"))]), "timeout")
+    self.assertEqual(self.wait([run(1, self.MINE, job("build"), job("./test.sh (ubuntu-latest)", None, None))]), "timeout")
 
   def test_a_failed_or_canceled_required_check_fails(self):
-    for bucket in ("fail", "cancel"):
-      self.assertEqual(self.wait([{"name": "build", "bucket": bucket, "event": "pull_request"}]), "fail")
+    for conclusion in ("failure", "cancelled", "timed_out", "startup_failure"):
+      with self.subTest(conclusion=conclusion):
+        self.assertEqual(self.wait([run(1, self.MINE, job("build", conclusion))]), "fail")
+
+  def test_a_check_passes_only_when_every_run_of_it_has(self):
+    self.assertEqual(self.wait([self.green(1), run(2, self.MINE, job("build", None))]), "timeout")
 
   def test_runs_from_before_the_reopen_do_not_count(self):
     since = "2026-12-17T10:00:00Z"
-    self.assertEqual(self.wait(self.passing(*bp_sync.REQUIRED), since=since), "timeout")
-    failed_before = {"name": "build", "bucket": "fail", "event": "pull_request", "startedAt": self.BEFORE}
-    self.assertEqual(self.wait([failed_before, *self.passing(*bp_sync.REQUIRED, started=self.AFTER)], since=since), "pass")
+    self.assertEqual(self.wait([self.green()], since=since), "timeout")
+    failed_before = run(1, self.MINE, job("build", "failure", self.BEFORE))
+    self.assertEqual(self.wait([failed_before, self.green(2, started=self.AFTER)], since=since), "pass")
 
   def test_the_push_run_on_master_does_not_count(self):
-    pending = {"name": "build", "bucket": "pending", "event": "push"}
-    self.assertEqual(self.wait([*self.passing(*bp_sync.REQUIRED), pending]), "pass")
+    for branch in ("master", self.MINE):  # nor a push run on the PR's own branch
+      push = run(2, branch, job("build", "failure"), event="push")
+      self.assertEqual(self.wait([self.green(), push]), "pass")
+
+  def test_a_moved_head_or_another_commits_runs_do_not_count(self):
+    self.assertEqual(self.wait([self.green()], head="b" * 40), "timeout")  # the PR's head moved on
+    self.assertEqual(self.wait([self.green(sha="c" * 40)]), "timeout")
 
 
 class TestBody(unittest.TestCase):
