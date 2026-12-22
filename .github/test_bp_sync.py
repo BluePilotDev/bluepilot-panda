@@ -696,12 +696,12 @@ class TestMergeStep(unittest.TestCase):
 
   def merge(self, review: str | None, overlap: str = "", view: dict | None = None, checks: str = "pass", after: str | None = "same",
             tip: str = "b" * 40, resolve: str = "", labels=(), record: tuple | None = ("a" * 40, "b" * 40, ""), pin: str = "a" * 40,
-            target: str = "") -> FakeGh:
+            target: str = "", comments=None) -> FakeGh:
     """review: before the wait; after: the review read once the checks passed ("same" = unchanged). tip / resolve / pin: what
     GitHub says right before the merge (the target's head, the resolve branch's head or "" for none, the pin). record: the
     body's checks record."""
     t = bp_sync.target(target)
-    fake = FakeGh(view=view or {**self.VIEW, "headRefName": t.pointer, "baseRefName": t.name}, labels=labels,
+    fake = FakeGh(view=view or {**self.VIEW, "headRefName": t.pointer, "baseRefName": t.name}, labels=labels, comments={"5": comments or []},
                   body=f"body\n\n{bp_sync.checks_mark(*record)}\n" if record else "body")
     self.since = []
     reviews = iter([review, review if after == "same" else after])
@@ -725,6 +725,28 @@ class TestMergeStep(unittest.TestCase):
         fake = self.merge(review, overlap)
         self.assertFalse(fake.did("pr", "merge") or fake.did(*self.DISPATCH))
         self.assertTrue(self.held(fake))
+
+  def hold_notes(self, fake: FakeGh) -> list[str]:
+    return [c[-1] for c in fake.did("pr", "comment", "5") if c[-1].startswith(bp_sync.HOLD_NOTE)]
+
+  def test_a_hold_says_why_in_one_comment(self):
+    fake = self.merge(self.GOOD, checks="fail")
+    notes = self.hold_notes(fake)
+    self.assertEqual(len(notes), 1)
+    self.assertIn("a required check failed or was canceled", notes[0])
+
+  def test_the_same_reason_is_not_said_again_but_a_new_one_is(self):
+    said = self.hold_notes(self.merge(self.GOOD, checks="fail"))[0]
+    bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": said, "id": 9}
+    self.assertEqual(self.hold_notes(self.merge(self.GOOD, checks="fail", labels=[bp_sync.HOLD], comments=[bot])), [])
+    forged = {**bot, "user": {"login": "someone"}, "body": said.replace("a required check failed or was canceled", "the review says do not merge")}
+    again = self.hold_notes(self.merge("❌ Do not merge: x", labels=[bp_sync.HOLD], comments=[bot, forged]))
+    self.assertEqual(len(again), 1)
+    self.assertIn("do not merge", again[0])
+
+  def test_no_hold_says_nothing(self):
+    self.assertEqual(self.hold_notes(self.merge(self.GOOD)), [])
+    self.assertEqual(self.hold_notes(self.merge(self.GOOD, checks="timeout")), [])
 
   def test_a_failed_or_canceled_required_check_holds_for_a_person(self):
     fake = self.merge(self.GOOD, checks="fail")

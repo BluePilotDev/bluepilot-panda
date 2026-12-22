@@ -36,6 +36,7 @@ GOOD, LOOK, STOP = "✅ Good to merge", "⚠️ Needs a look:", "❌ Do not merg
 REQUEST = "@bluepilot-sync review"
 HOLD, CONFLICT = "sync-hold", "sync-conflict"
 MARK = "<!-- sync-review"
+HOLD_NOTE = "<!-- sync-hold -->"  # starts the comment that says why a PR is held
 CHECKS = re.compile(r"<!-- sync-checks ([0-9a-f]{40}) ([0-9a-f]{40}) (\S+) -->")
 SHA = re.compile(r"[0-9a-f]{40}")
 INCOMPLETE = ("_This review was given a truncated diff or not every file (its table says which), so it can't clear a merge: "
@@ -394,10 +395,25 @@ def marker(head: str, integration: str, incomplete: bool = False) -> str:
   return f"{MARK} {head} {integration}{' incomplete' if incomplete else ''} -->"
 
 
-def bot_reviews(pr: str) -> list[dict]:
-  """The App's own review comments: anyone can comment, and a forged one must neither stand in for a review nor block one."""
+def bot_notes(pr: str, mark: str) -> list[dict]:
+  """The App's own comments that start with mark, oldest first: anyone can comment, and a forged one counts for nothing."""
   out = gh("api", f"repos/{REPO}/issues/{pr}/comments", "--paginate", "-q", ".[] | @json")
-  return [c for c in map(json.loads, out.splitlines()) if c["user"]["login"] == BOT_LOGIN and c["body"].startswith(MARK)]
+  return [c for c in map(json.loads, out.splitlines()) if c["user"]["login"] == BOT_LOGIN and c["body"].startswith(mark)]
+
+
+def bot_reviews(pr: str) -> list[dict]:
+  """The App's own review comments: a forged one must neither stand in for a review nor block one."""
+  return bot_notes(pr, MARK)
+
+
+def say_hold(pr: str, why: str) -> None:
+  """Say once in a comment why the PR is held: a new comment only when the reason differs from the last one said."""
+  note = (f"{HOLD_NOTE}\nHeld: {why}. The job won't merge this PR on its own; the checks still run. To release it, merge it by hand "
+          + "with a merge commit (never squash or rebase), or remove the cause (a fresh review, a rerun of the failed check): the "
+          + "next run then merges it on green.")
+  said = bot_notes(pr, HOLD_NOTE)
+  if not said or said[-1]["body"] != note:
+    gh("pr", "comment", pr, "-R", REPO, "--body", note)
 
 
 def review_of(pr: str, head: str, integration: str) -> str | None:
@@ -671,6 +687,7 @@ def merge() -> int:
     why = hold_reason(has_overlap, review_of(pr, head, integration))  # a review request may have landed during the wait
   set_label(pr, HOLD, bool(why))  # the label follows the state: the next run clears it once the reason is gone
   if why:
+    say_hold(pr, why)
     print(f"::notice::#{pr} is held: {why}. Merge it by hand with a merge commit, or fix it and let the next run merge it.")
     return 0
   if result != "pass":
