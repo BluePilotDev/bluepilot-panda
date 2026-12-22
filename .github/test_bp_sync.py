@@ -402,6 +402,9 @@ class TestResolve(SyncCase):
     self.assertEqual(len(notes), 1)
     self.assertRegex(notes[0], "1 commit of upstream's past the pin")
     self.assertRegex(notes[0], "must not be merged as is")
+    self.assertTrue(fake.did("pr", "edit", "6", "-R", bp_sync.REPO, "--add-label", bp_sync.CONFLICT))
+    self.assertNotEqual(json.loads(self.sync(FakeGh(open_prs={"sync/sunnypilot-pin": "5", "sync/resolve-bp-panda": "6"}), hand)
+                                   .get("review", "{}")).get("on"), "6")  # never handed to the model
     bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": notes[0], "id": 31}
     again = FakeGh(open_prs={"sync/sunnypilot-pin": "5", "sync/resolve-bp-panda": "6"}, comments={"6": [bot]})
     self.sync(again, hand)
@@ -592,12 +595,14 @@ class TestRequestJob(unittest.TestCase):
     self.addCleanup(tmp.cleanup)
     self.event, self.out = os.path.join(tmp.name, "event.json"), os.path.join(tmp.name, "out")
 
-  def request(self, event: dict, view: dict | None = None, permission: str = "write") -> tuple[FakeGh, dict]:
+  def request(self, event: dict, view: dict | None = None, permission: str = "write", past: int = 0, pin: str = "d" * 40) -> tuple[FakeGh, dict]:
     Path(self.event).write_text(json.dumps(event))
     Path(self.out).write_text("")
     fake = FakeGh(view=view or self.SYNC)
+    self.pins_read = []
     with mock.patch.multiple(bp_sync, gh=fake, gh_api=lambda path, q: (permission, True), remote_branch=lambda g, b: "a" * 40,
-                             upstream_tip=lambda g: "c" * 40, review_inputs=lambda *a, **k: {"files": []}, Git=mock.Mock()), \
+                             upstream_tip=lambda g: "c" * 40, review_inputs=lambda *a, **k: {"files": []}, Git=mock.Mock(),
+                             read_pin=lambda: self.pins_read.append(pin) or pin, past_pin=lambda g, c, p, tip: past), \
          mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": self.event, "GITHUB_OUTPUT": self.out}):
       self.assertEqual(bp_sync.request(), 0)
     return fake, outputs(self.out)
@@ -619,11 +624,34 @@ class TestRequestJob(unittest.TestCase):
         self.assertFalse(fake.did("api", "-X", "POST"))
         self.assertEqual(out, {})
 
+  OPENED = {"pull_request": {"number": 141, "head": {"ref": "sync/resolve-bp-panda", "repo": {"full_name": bp_sync.REPO}},
+                             "base": {"ref": "bp-panda"}}}
+  RESOLVE = {**SYNC, "headRefName": "sync/resolve-bp-panda"}
+
   def test_an_opened_hand_resolve_is_reviewed(self):
-    fake, out = self.request({"pull_request": {"number": 141, "head": {"ref": "sync/resolve-bp-panda", "repo": {"full_name": bp_sync.REPO}},
-                                               "base": {"ref": "bp-panda"}}})
+    fake, out = self.request(self.OPENED)
     self.assertEqual(json.loads(out["review"])["on"], "141")
-    self.assertFalse(fake.calls)
+    self.assertEqual(self.pins_read, ["d" * 40])  # the pin is read for every resolve
+    self.assertFalse(fake.did("pr", "comment") or fake.did("pr", "edit"))
+
+  def test_a_resolve_past_the_pin_is_caught_at_open_and_on_request_and_never_reviewed(self):
+    for event, view, num in ((self.OPENED, None, "141"), (self.comment(), self.RESOLVE, "140")):
+      with self.subTest(num=num):
+        fake, out = self.request(event, view, past=2)
+        self.assertNotIn("review", out)  # no model review that could call it good to merge
+        notes = [c[-1] for c in fake.did("pr", "comment", num) if c[-1].startswith(bp_sync.PAST_NOTE)]
+        self.assertEqual(len(notes), 1)
+        self.assertRegex(notes[0], "2 commits of upstream's past the pin")
+        self.assertTrue(fake.did("pr", "edit", num, "-R", bp_sync.REPO, "--add-label", bp_sync.CONFLICT))
+
+  def test_an_unreadable_pin_reviews_no_resolve(self):
+    with self.assertRaises(SystemExit):
+      self.request(self.OPENED, pin="")
+    self.assertEqual(outputs(self.out), {})
+
+  def test_a_request_on_the_sync_pr_needs_no_pin(self):
+    self.request(self.comment())
+    self.assertEqual(self.pins_read, [])
 
   def test_any_other_opened_pr_is_not(self):
     fake, out = self.request({"pull_request": {"number": 141, "head": {"ref": "feature", "repo": {"full_name": bp_sync.REPO}},

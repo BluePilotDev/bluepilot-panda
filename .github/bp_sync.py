@@ -37,6 +37,7 @@ REQUEST = "@bluepilot-sync review"
 HOLD, CONFLICT = "sync-hold", "sync-conflict"
 MARK = "<!-- sync-review"
 HOLD_NOTE = "<!-- sync-hold -->"  # starts the comment that says why a PR is held
+PAST_NOTE = "<!-- sync-past -->"  # starts the note on a hand resolve that holds commits past the pin
 CHECKS = re.compile(r"<!-- sync-checks ([0-9a-f]{40}) ([0-9a-f]{40}) (\S+) -->")
 SHA = re.compile(r"[0-9a-f]{40}")
 INCOMPLETE = ("_This review was given a truncated diff or not every file (its table says which), so it can't clear a merge: "
@@ -429,6 +430,20 @@ def keep_note(pr: str, mark: str, text: str) -> None:
     gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c['id']}")
 
 
+def past_note(pr: str, t: Target, pin: str, n: int) -> None:
+  """A hand resolve that holds n upstream commits past the pin gets one note and sync-conflict; both go once it is redone."""
+  keep_note(pr, PAST_NOTE, "" if not n else f"❌ This hand resolve holds {commits(n)} of upstream's past the pin (`{pin[:8]}`) and must "
+            + f"not be merged as is: `{t.name}` must never get a commit past the pin. Redo it with `git merge --no-ff {pin}`, not "
+            + "upstream's `master`.")
+  set_label(pr, CONFLICT, bool(n))
+
+
+def ensure_commit(git: Git, sha: str) -> None:
+  """A commit from sunnypilot/panda that this repo's history doesn't have yet."""
+  if not git.ok("cat-file", "-e", f"{sha}^{{commit}}"):
+    git("fetch", "-q", "--no-tags", UPSTREAM_URL, sha)
+
+
 def say_hold(pr: str, why: str) -> None:
   """Say once in a comment why the PR is held: a new comment only when the reason differs from the last one said."""
   note = (f"{HOLD_NOTE}\nHeld: {why}. The job won't merge this PR on its own; the checks still run. To release it, merge it by hand "
@@ -493,8 +508,7 @@ def sync(git: Git | None = None) -> int:
   pin = read_pin()
   if not pin:
     sys.exit(f"::error::can't read the panda pin on {BPX_REPO} {PIN_BRANCH}")
-  if not git.ok("cat-file", "-e", f"{pin}^{{commit}}"):
-    git("fetch", "-q", "--no-tags", UPSTREAM_URL, pin)
+  ensure_commit(git, pin)
   branch = remote_branch(git, t.resolve)
   tidied = bool(branch) and not open_pr(t.resolve, t.name) and (git.is_ancestor(branch, integration) or merged_before(t, branch))
   if tidied:
@@ -528,9 +542,7 @@ def sync(git: Git | None = None) -> int:
     keep_note(resolve_pr, "<!-- sync-behind -->", "" if not pl.behind else f"This hand resolve is {commits(pl.behind)} behind the pin (`{pin[:8]}`). "
               + "The sync job leaves it alone and never merges it: it stays mergeable (a merge commit), and what it lacks comes in "
               + "the next sync.")
-    keep_note(resolve_pr, "<!-- sync-past -->", "" if not pl.past else f"❌ This hand resolve holds {commits(pl.past)} of upstream's past the pin "
-              + f"(`{pin[:8]}`) and must not be merged as is: `{t.name}` must never get a commit past the pin. Redo it with "
-              + f"`git merge --no-ff {pin}`, not upstream's `master`.")
+    past_note(resolve_pr, t, pin, pl.past)
   sync_pr = upsert_pr(t, f"sync: sunnypilot's panda pin {pin[:8]} into {t.name}", pr_body(replace(summary, resolve_pr=resolve_pr), t),
                       pin, integration, started, old != pin)
   # waits for a person: a conflict, or a resolve branch nobody has opened a PR for
@@ -541,8 +553,9 @@ def sync(git: Git | None = None) -> int:
 
   if sync_merges:
     output(pr=sync_pr, head=pin, integration=integration, overlap="yes" if inputs["overlap"] else "")
-  # one review per run: a hand resolve PR nobody reviewed yet first (the review at open normally covers it), else the sync PR
-  if resolve_pr and branch and not bot_reviews(resolve_pr):
+  # one review per run: a hand resolve PR nobody reviewed yet first (the review at open normally covers it), else the sync PR.
+  # A resolve past the pin is never handed to the model: its note is the result, and no review may call it good to merge.
+  if resolve_pr and branch and not pl.past and not bot_reviews(resolve_pr):
     merged_up = git("merge-base", branch, tip)  # the upstream commit it merged
     output(review=json.dumps({"on": resolve_pr, "head": branch, **review_inputs(git, integration, merged_up, resolved=branch)}))
   elif (pl.conflicts or inputs["overlap"]) and review_of(sync_pr, pin, integration) is None:
@@ -579,7 +592,18 @@ def request() -> int:
   integration, head = remote_branch(git, t.name), remote_branch(git, head_ref)
   assert integration and head
   resolve = head_ref == t.resolve
-  up = git("merge-base", head, upstream_tip(git)) if resolve else head  # a resolve: the upstream commit it merged
+  up = head
+  if resolve:  # a resolve: the upstream commit it merged, and never past the pin
+    tip, pin = upstream_tip(git), read_pin()
+    if not pin:
+      sys.exit(f"::error::can't read the panda pin on {BPX_REPO} {PIN_BRANCH}: #{num} not reviewed")
+    ensure_commit(git, pin)
+    past = past_pin(git, head, pin, tip)
+    past_note(num, t, pin, past)
+    if past:
+      print(f"::notice::#{num} holds {commits(past)} past the pin {pin[:8]}: noted on the PR, not reviewed")
+      return 0
+    up = git("merge-base", head, tip)
   output(review=json.dumps({"on": num, "head": head, **review_inputs(git, integration, up, resolved=head if resolve else "")}))
   return 0
 
