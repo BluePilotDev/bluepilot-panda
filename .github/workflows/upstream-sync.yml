@@ -60,6 +60,7 @@ jobs:
       (github.event.pull_request.head.ref == 'sync/resolve-bp-panda' ||
       (startsWith(github.event.pull_request.base.ref, 'bpx-test/') && endsWith(github.event.pull_request.head.ref, '-resolve')))))
     runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
     timeout-minutes: 30
     outputs:
       pr: ${{ steps.run.outputs.pr }}
@@ -110,6 +111,7 @@ jobs:
     needs: sync
     if: ${{ !cancelled() && needs.sync.outputs.review != '' }}  # codespell:ignore cancelled
     runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
     timeout-minutes: 30
     permissions:
       contents: read
@@ -159,6 +161,7 @@ jobs:
     needs: [sync, review]
     if: ${{ !cancelled() && needs.sync.result == 'success' && (needs.sync.outputs.pr != '' || needs.review.result == 'success') }}  # codespell:ignore cancelled
     runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
     timeout-minutes: 70  # the merge step waits up to 50 minutes for the PR's required checks
     steps:
     - uses: actions/create-github-app-token@v2
