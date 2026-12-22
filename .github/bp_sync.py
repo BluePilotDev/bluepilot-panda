@@ -468,15 +468,16 @@ def bucket(job: dict) -> str:
 
 
 def pr_runs(head: str, head_ref: str) -> list[dict]:
-  """This PR's own check runs: the jobs of the pull_request workflow runs on its head commit from its own head branch. Checks
-  are matched by commit, and another PR with the same head commit (a proof run's, opened seconds apart) runs the same checks:
-  only the head branch tells them apart (the check runs' pull_requests list was seen empty). A failed read lists nothing:
-  pending, never passed."""
+  """This PR's own check runs: the jobs of the pull_request workflow runs on its head commit from its own head branch in this
+  repo. Checks are matched by commit, and another PR with the same head commit (a proof run's, opened seconds apart) runs the
+  same checks: only the head branch and repo tell them apart (the check runs' pull_requests list was seen empty). A failed read
+  lists nothing: pending, never passed."""
   out = gh("api", "--paginate", f"repos/{REPO}/actions/runs?event=pull_request&head_sha={head}&branch={quote(head_ref, safe='')}&per_page=100",
            "-q", ".workflow_runs[] | @json", check=False)
   checks = []
   for r in map(json.loads, out.splitlines()):
-    if (r.get("event"), r.get("head_sha"), r.get("head_branch")) != ("pull_request", head, head_ref):
+    head_repo = (r.get("head_repository") or {}).get("full_name")  # a fork's PR can have the same branch name and commit
+    if (r.get("event"), r.get("head_sha"), r.get("head_branch"), head_repo) != ("pull_request", head, head_ref, REPO):
       continue
     jobs = gh("api", "--paginate", f"repos/{REPO}/actions/runs/{r['id']}/jobs?per_page=100", "-q", ".jobs[] | @json", check=False)
     checks += [{"name": j["name"], "bucket": bucket(j), "startedAt": j.get("started_at") or ""} for j in map(json.loads, jobs.splitlines())]

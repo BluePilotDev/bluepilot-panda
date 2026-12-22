@@ -85,9 +85,10 @@ def job(name: str, conclusion: str | None = "success", started: str | None = "20
   return {"name": name, "status": "in_progress" if conclusion is None else "completed", "conclusion": conclusion, "started_at": started}
 
 
-def run(i: int, branch: str, *jobs: dict, sha: str = "a" * 40, event: str = "pull_request") -> dict:
-  """A workflow run on a commit, from a PR's head branch, with its jobs."""
-  return {"id": i, "head_branch": branch, "head_sha": sha, "event": event, "jobs": list(jobs)}
+def run(i: int, branch: str, *jobs: dict, sha: str = "a" * 40, event: str = "pull_request", repo: str | None = bp_sync.REPO) -> dict:
+  """A workflow run on a commit, from a PR's head branch in a head repository (None: the API gave none), with its jobs."""
+  return {"id": i, "head_branch": branch, "head_sha": sha, "event": event, "jobs": list(jobs),
+          "head_repository": {"full_name": repo} if repo else None}
 
 
 def outputs(path: str) -> dict:
@@ -1017,6 +1018,12 @@ class TestWaitChecks(unittest.TestCase):
     for branch in ("master", self.MINE):  # nor a push run on the PR's own branch
       push = run(2, branch, job("build", "failure"), event="push")
       self.assertEqual(self.wait([self.green(), push]), "pass")
+
+  def test_a_forks_runs_with_the_same_branch_and_commit_never_count(self):
+    for repo in ("someone/bluepilot-panda", None):
+      with self.subTest(repo=repo):
+        self.assertEqual(self.wait([self.green(repo=repo)]), "timeout")
+        self.assertEqual(self.wait([self.green(1, repo=repo), self.green(2)]), "pass")
 
   def test_a_moved_head_or_another_commits_runs_do_not_count(self):
     self.assertEqual(self.wait([self.green()], head="b" * 40), "timeout")  # the PR's head moved on
