@@ -68,8 +68,6 @@ class FakeGh:
       return json.dumps(self.checks)
     if a[0] == "api" and a[1].endswith("/comments"):
       return "\n".join(json.dumps(c) for c in self.comments.get(a[1].split("/")[-2], []))
-    if a[:2] == ["api", f"repos/{bp_sync.BPX_REPO}"]:
-      return "bp-dev"
     return ""
 
   def did(self, *prefix: str) -> list[tuple]:
@@ -672,7 +670,7 @@ class TestChecksRecord(unittest.TestCase):
 class TestMergeStep(unittest.TestCase):
   VIEW = {"headRefName": "sync/sunnypilot-pin", "baseRefName": "bp-panda", "isCrossRepository": False, "state": "OPEN"}
   GOOD = "✅ Good to merge: fine."
-  DISPATCH = ("api", "-X", "POST", f"repos/{bp_sync.BPX_REPO}/actions/workflows/bpx-sync.yml/dispatches")
+  DISPATCH = ("api", "-X", "POST", f"repos/{bp_sync.BPX_REPO}/dispatches")
 
   def merge(self, review: str | None, overlap: str = "", view: dict | None = None, checks: str = "pass", after: str | None = "same",
             tip: str = "b" * 40, resolve: str = "", labels=(), record: tuple | None = ("a" * 40, "b" * 40, ""), pin: str = "a" * 40,
@@ -726,7 +724,7 @@ class TestMergeStep(unittest.TestCase):
         self.assertFalse({"--squash", "--rebase", "--admin"} & set(merged[0]))
         self.assertEqual(merged[0][merged[0].index("--match-head-commit") + 1], "a" * 40)
         dispatch = fake.did(*self.DISPATCH)
-        self.assertEqual(dispatch, [(*self.DISPATCH, "-f", "ref=bp-dev", "-f", "inputs[target]=")])
+        self.assertEqual(dispatch, [(*self.DISPATCH, "-f", "event_type=bpx-sync")])  # no target: bpx sync takes its default branch
         self.assertEqual(fake.envs[dispatch[0]]["GH_TOKEN"], "bpx-tok")
         self.assertLess(fake.calls.index(merged[0]), fake.calls.index(dispatch[0]))
 
@@ -767,7 +765,7 @@ class TestMergeStep(unittest.TestCase):
   def test_a_proof_run_merges_into_its_test_branch_and_starts_nothing(self):
     fake = self.merge(self.GOOD, target="bpx-test/p")
     self.assertTrue(fake.did("pr", "merge", "5"))
-    self.assertFalse(fake.did(*self.DISPATCH) or fake.did("api", f"repos/{bp_sync.BPX_REPO}"))
+    self.assertFalse(fake.did(*self.DISPATCH) or [c for c in fake.calls if any(f"repos/{bp_sync.BPX_REPO}/" in a for a in c)])
 
   def test_a_proof_run_never_merges_a_pr_into_bp_panda(self):
     with self.assertRaises(SystemExit):

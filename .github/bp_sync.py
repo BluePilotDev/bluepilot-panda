@@ -637,17 +637,15 @@ def post(path: str) -> int:
 
 
 def start_bpx() -> None:
-  """Start bpx sync in BluePilotDev/bluepilot on its default branch, so bp-dev picks up the new bp-panda commit without waiting
-  for the next bp-sunnypilot publish. BPX_TOKEN is an App token for that repo."""
+  """Start bpx sync in BluePilotDev/bluepilot, so bp-dev picks up the new bp-panda commit without waiting for the next
+  bp-sunnypilot publish: a `bpx-sync` repository dispatch with no target, which bpx sync reads as its default branch (the same
+  event public-sync sends). BPX_TOKEN is an App token for that repo with contents write, all a repository dispatch needs."""
   token = os.environ.get("BPX_TOKEN", "")
   if not token:
     print(f"::warning::bpx sync not started in {BPX_REPO}: BPX_TOKEN is empty")
     return
-  env = {**os.environ, "GH_TOKEN": token}
-  ref = gh("api", f"repos/{BPX_REPO}", "-q", ".default_branch", env=env)
-  gh("api", "-X", "POST", f"repos/{BPX_REPO}/actions/workflows/bpx-sync.yml/dispatches", "-f", f"ref={ref}", "-f", "inputs[target]=",
-     env=env)
-  print(f"started bpx sync in {BPX_REPO} on {ref}")
+  gh("api", "-X", "POST", f"repos/{BPX_REPO}/dispatches", "-f", "event_type=bpx-sync", env={**os.environ, "GH_TOKEN": token})
+  print(f"started bpx sync in {BPX_REPO}")
 
 
 def merge() -> int:

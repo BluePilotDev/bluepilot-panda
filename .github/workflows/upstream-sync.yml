@@ -162,7 +162,7 @@ jobs:
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
         owner: BluePilotDev
         repositories: bluepilot
-        permission-actions: write  # all a workflow_dispatch needs
+        permission-contents: write  # all a repository_dispatch needs
     - uses: actions/checkout@v7
       with:
         sparse-checkout: .github
