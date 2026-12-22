@@ -1,0 +1,21 @@
+# Temporary: see probe-min.yml. Same, with a manual input read in the concurrency group and the workflow env.
+name: probe inputs
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        default: ''
+  pull_request_target:
+    types: [opened]
+permissions: {}
+concurrency:
+  group: >-
+    probe-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) ||
+    format('sync-{0}', inputs.target || 'bp-panda') }}
+env:
+  TARGET: ${{ inputs.target }}
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
