@@ -7,6 +7,7 @@
 # (`sync-hold`); then it starts `bpx sync` in BluePilotDev/bluepilot. A conflict waits for a maintainer, who pushes a resolve to
 # `sync/resolve-bp-panda` and opens a resolve PR (`sync-conflict`): the job reviews it once and never merges it. It never
 # force-pushes `master`. The logic is in .github/bp_sync.py, tested by .github/test_bp_sync.py (run by bp-sync-tests.yml).
+# For now it runs only by hand (Actions -> upstream sync -> Run workflow): the schedule is added after the proof run.
 #
 # A run by hand can name a `bpx-test/` branch as its target for a proof run: every branch it writes is named after that target,
 # it leaves `master` alone and it starts nothing in BluePilotDev/bluepilot.
@@ -26,8 +27,6 @@
 name: upstream sync
 
 on:
-  schedule:
-    - cron: '37 9 * * *'  # daily, 09:37 UTC: after ford-op/bp-sunnypilot's nightly sync and its publish to bp-sunnypilot
   workflow_dispatch:
     inputs:
       target:
@@ -55,7 +54,7 @@ jobs:
   sync:
     # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
     if: >-
-      github.repository == 'BluePilotDev/bluepilot-panda' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.repository == 'BluePilotDev/bluepilot-panda' && (github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
       (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.head.ref == 'sync/resolve-bp-panda' ||
@@ -90,7 +89,7 @@ jobs:
     # starting bpx sync after a hand merge of a resolve: a second token, for that one dispatch (never on a proof run)
     - uses: actions/create-github-app-token@v2
       id: bpx
-      if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.target
+      if: github.event_name == 'workflow_dispatch' && !inputs.target
       with:
         app-id: ${{ secrets.SYNC_APP_ID }}
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
@@ -195,7 +194,7 @@ jobs:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         REVIEW: ${{ needs.sync.outputs.review }}
       run: python3 .github/bp_sync.py post "$RUNNER_TEMP/review/review.md"
-    # only on a scheduled or hand run (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR
+    # only on a run by hand (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR
     # open with a warning
     - name: Merge on green
       if: needs.sync.outputs.pr != ''
