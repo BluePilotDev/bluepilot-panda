@@ -1,0 +1,24 @@
+# The panda sync job's own tests (.github/test_bp_sync.py, BluePilotDev/bluepilot#794), on every PR that touches .github/.
+# Not a required check: bp-panda's required checks are upstream's `build` and `./test.sh (ubuntu-latest)`.
+name: sync job tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+
+permissions: {}
+
+jobs:
+  test:
+    name: sync job tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        sparse-checkout: .github
+        persist-credentials: false
+    - run: python3 -m unittest discover -s .github -p 'test_bp_*.py'

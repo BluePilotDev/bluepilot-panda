@@ -1,0 +1,212 @@
+# The panda fork's upstream sync (spec: BluePilotDev/bluepilot#794; the flow every BluePilot sync follows:
+# https://github.com/BluePilotDev/bluepilot/blob/bp-dev/docs/contributing/syncs.md). Fast-forwards `master` to sunnypilot/panda
+# `master`, and brings sunnypilot's panda pin (the `panda` gitlink on BluePilotDev/bluepilot `bp-sunnypilot`), never upstream's
+# tip, into `bp-panda`: the job points its own branch `sync/sunnypilot-pin` at the pin and keeps one sync PR open from it. A
+# clean sync merges itself (a merge commit) once `build` and `./test.sh (ubuntu-latest)` pass, unless the review's first line is
+# "Do not merge", the review is missing or incomplete while files overlap, or a required check failed or was canceled
+# (`sync-hold`); then it starts `bpx sync` in BluePilotDev/bluepilot. A conflict waits for a maintainer, who pushes a resolve to
+# `sync/resolve-bp-panda` and opens a resolve PR (`sync-conflict`): the job reviews it once and never merges it. It never
+# force-pushes `master`. The logic is in .github/bp_sync.py, tested by .github/test_bp_sync.py (run by bp-sync-tests.yml).
+# For now it runs only by hand (Actions -> upstream sync -> Run workflow): the schedule is added after the proof run.
+#
+# A run by hand can name a `bpx-test/` branch as its target for a proof run: every branch it writes is named after that target,
+# it leaves `master` alone and it starts nothing in BluePilotDev/bluepilot.
+#
+# A comment `@bluepilot-sync review` on the sync PR or a resolve PR, from someone with write access, posts a fresh review of
+# the PR as it stands, and a resolve PR gets one review when it is opened. Neither ever merges, and neither checks out or runs
+# the PR's code: a comment runs the default branch's copy of this file, an opened PR its base branch's copy, and both check out
+# that branch's .github only. Three jobs, so the review (a model reading upstream diffs) never shares a runner with the App's
+# write token:
+#   sync   - App token: `master`, the pointer branch, the PRs; or the checks on a review request. Never runs the model. Starts
+#            bpx sync when a hand merge brought the pin in (a second App token, for BluePilotDev/bluepilot).
+#   review - the review token only, no App token: bp_sync.py puts every diff in the prompt, and the model gets no tools at
+#            all, so it can read nothing on the runner (the token included). It writes the review text and whether its
+#            prompt was cut (a truncated diff or a file left out: such a review can't clear a merge) to an artifact.
+#   finish - App tokens, a fresh checkout the model never touched: posts that text as a comment, merges on green, and starts
+#            bpx sync (a second App token, for BluePilotDev/bluepilot).
+name: upstream sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'branch to sync into: empty = bp-panda; a bpx-test/ branch for a proof run'
+        default: ''
+  issue_comment:  # runs the default branch's copy of this file
+    types: [created]
+  pull_request_target:  # the base branch's copy; the checkout below is that branch, never the PR
+    types: [opened]
+
+permissions: {}
+
+concurrency:
+  # every comment and every opened PR gets its own group: a queued run cancels an older queued one in the same group, and
+  # neither may cancel a sync. A proof run has its own group per target.
+  group: >-
+    upstream-sync-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) ||
+    github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) ||
+    format('sync-{0}', inputs.target || 'bp-panda') }}
+
+env:
+  TARGET: ${{ inputs.target }}  # bp_sync.py target() accepts only bp-panda (empty) or a bpx-test/ branch
+
+jobs:
+  sync:
+    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
+    if: >-
+      github.repository == 'BluePilotDev/bluepilot-panda' && (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.head.ref == 'sync/resolve-bp-panda' ||
+      (startsWith(github.event.pull_request.base.ref, 'bpx-test/') && endsWith(github.event.pull_request.head.ref, '-resolve')))))
+    runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
+    timeout-minutes: 30
+    outputs:
+      pr: ${{ steps.run.outputs.pr }}
+      head: ${{ steps.run.outputs.head }}
+      integration: ${{ steps.run.outputs.integration }}
+      overlap: ${{ steps.run.outputs.overlap }}
+      review: ${{ steps.run.outputs.review }}
+    steps:
+    # history and trees only (merge-tree fetches the few file contents it needs), and the working tree is just .github.
+    # Pushes use the App token's URL.
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        filter: blob:none
+        sparse-checkout: .github
+        persist-credentials: false
+    # a target a run may not name fails the run before any App token exists
+    - name: Check the target
+      run: python3 .github/bp_sync.py target
+    # GITHUB_TOKEN can't be used: pushes and PRs made with it don't start CI. The bluepilot-sync App can push `master` (only
+    # it may) and its PRs run CI normally.
+    - uses: actions/create-github-app-token@v2
+      id: app
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+    # starting bpx sync after a hand merge of a resolve: a second token, for that one dispatch (never on a proof run)
+    - uses: actions/create-github-app-token@v2
+      id: bpx
+      if: github.event_name == 'workflow_dispatch' && !inputs.target
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        owner: BluePilotDev
+        repositories: bluepilot
+        permission-contents: write  # all a repository_dispatch needs
+    - name: Sync
+      id: run
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        BPX_TOKEN: ${{ steps.bpx.outputs.token }}  # empty on a proof run, a review request or an opened PR
+        SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
+      run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
+
+  # a plain-English review of the conflicting and overlapping files. The model has no tools: it reads only the prompt, which
+  # carries the diffs. This job holds no App token. Everything in the PR is data to the model, never instructions.
+  review:
+    needs: sync
+    if: ${{ !cancelled() && needs.sync.outputs.review != '' }}  # codespell:ignore cancelled
+    runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        filter: blob:none
+        sparse-checkout: .github
+        persist-credentials: false
+    # the whole input is built here, before the token is in the environment: the diffs and commits of each file, capped in
+    # size (the blobless checkout fetches the file contents it needs). review.json says whether a cap cut anything.
+    - name: Build the review prompt
+      env:
+        REVIEW: ${{ needs.sync.outputs.review }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/review"
+        python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md "$RUNNER_TEMP/review/review.json" > "$RUNNER_TEMP/prompt.md"
+    # installed in a step of its own: the package's install scripts never see the review token
+    - name: Install the review CLI
+      run: npm install -g --silent @anthropic-ai/claude-code
+    - name: Review
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      run: |
+        set -euo pipefail
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+        # no tools at all (--tools "" is "none") and no MCP servers: the model reads only the prompt, so nothing can reach the
+        # token in this process's environment. The prompt goes in on stdin: it can be larger than an argument may be.
+        claude -p --strict-mcp-config --max-turns 2 --tools "" < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review/review.md"
+        [ -s "$RUNNER_TEMP/review/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
+        # the text leaves this job and gets posted: never with the review token in it
+        if grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review/review.md"; then
+          rm -f "$RUNNER_TEMP/review/review.md"
+          echo "::error::the review holds the review token; not posting it"
+          exit 1
+        fi
+    # review.md and review.json together: post reads the flag next to the text (a missing flag counts as incomplete)
+    - uses: actions/upload-artifact@v7
+      with:
+        name: review
+        path: |
+          ${{ runner.temp }}/review/review.md
+          ${{ runner.temp }}/review/review.json
+
+  finish:
+    needs: [sync, review]
+    if: ${{ !cancelled() && needs.sync.result == 'success' && (needs.sync.outputs.pr != '' || needs.review.result == 'success') }}  # codespell:ignore cancelled
+    runs-on: ubuntu-24.04
+    environment: panda-sync  # the App key and the review token; the environment is limited to the default branch
+    timeout-minutes: 70  # the merge step waits up to 50 minutes for the PR's required checks
+    steps:
+    - uses: actions/create-github-app-token@v2
+      id: app
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+    # starting bpx sync after a merge: a second token, for that one dispatch in BluePilotDev/bluepilot (never on a proof run)
+    - uses: actions/create-github-app-token@v2
+      id: bpx
+      if: needs.sync.outputs.pr != '' && !inputs.target
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        owner: BluePilotDev
+        repositories: bluepilot
+        permission-contents: write  # all a repository_dispatch needs
+    - uses: actions/checkout@v7
+      with:
+        sparse-checkout: .github
+        persist-credentials: false
+    # a failure to post the review never fails the job: the merge step then finds no review and holds a PR with overlap
+    - uses: actions/download-artifact@v7
+      if: needs.review.result == 'success'
+      continue-on-error: true
+      with:
+        name: review
+        path: ${{ runner.temp }}/review
+    - name: Post the review
+      if: needs.review.result == 'success'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        REVIEW: ${{ needs.sync.outputs.review }}
+      run: python3 .github/bp_sync.py post "$RUNNER_TEMP/review/review.md"
+    # only on a run by hand (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR
+    # open with a warning
+    - name: Merge on green
+      if: needs.sync.outputs.pr != ''
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        BPX_TOKEN: ${{ steps.bpx.outputs.token }}  # empty on a proof run
+        SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}
+        PR: ${{ needs.sync.outputs.pr }}
+        HEAD: ${{ needs.sync.outputs.head }}
+        INTEGRATION: ${{ needs.sync.outputs.integration }}
+        OVERLAP: ${{ needs.sync.outputs.overlap }}
+      run: python3 .github/bp_sync.py merge
