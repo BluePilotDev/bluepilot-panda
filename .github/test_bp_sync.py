@@ -102,6 +102,8 @@ class TestTarget(unittest.TestCase):
 
 
 class SyncCase(unittest.TestCase):
+  NOW = "2026-12-21T10:00:00Z"
+
   """sync() with GitHub stubbed. S is the common start; I is the target branch (bp-panda), P the pin sunnypilot's openpilot
   pins, U sunnypilot/panda's master tip (past the pin unless a test moves it)."""
   def setUp(self):
@@ -115,6 +117,7 @@ class SyncCase(unittest.TestCase):
     self.p = self.r.commit([self.s], {"up.py": "up\n"})  # a clean sync
     self.u = self.r.commit([self.p], {"up.py": "past the pin\n"})
     self.pushed: list[tuple[str, str, str]] = []  # (branch, commit, lease)
+    self.events: list[str] = []  # "now" and "push", in order
     self.mirror_moved: list[str] = []
 
   def conflict(self):
@@ -129,8 +132,8 @@ class SyncCase(unittest.TestCase):
     heads = {t.name: self.i, bp_sync.MIRROR: self.u, t.resolve: branch, t.pointer: pointer}
     with mock.patch.multiple(bp_sync, gh=fake, UPSTREAM_URL=str(self.git.cwd), read_pin=lambda: self.p,
                              fast_forward_mirror=lambda g, u: self.mirror_moved.append(u) or True,
-                             push_branch=lambda g, b, c, old: self.pushed.append((b, c, old or "")),
-                             remote_branch=lambda g, b: heads.get(b)), \
+                             push_branch=lambda g, b, c, old: self.pushed.append((b, c, old or "")) or self.events.append("push"),
+                             now=lambda: self.events.append("now") or self.NOW, remote_branch=lambda g, b: heads.get(b)), \
          mock.patch.dict(os.environ, {"GITHUB_OUTPUT": self.out, "SYNC_ASSIGNEES": "alice, bob", "TARGET": target, "BPX_TOKEN": "bpx-tok"}):
       self.assertEqual(bp_sync.sync(self.git), rc)
     return outputs(self.out)
@@ -186,7 +189,27 @@ class TestSyncJob(SyncCase):
     self.assertEqual([create[0][create[0].index(k) + 1] for k in ("--head", "--base")], ["sync/sunnypilot-pin", "bp-panda"])
     self.assertEqual((out["head"], out["integration"], out["overlap"]), (self.p, self.i, ""))
     self.assertNotIn("review", out)  # nothing overlaps, nothing to review
-    self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, ""))
+    # a new PR counts only runs from before the push and the open on: not another PR's runs on the same commit
+    self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, self.NOW))
+    self.assertLess(self.events.index("now"), self.events.index("push"))
+
+  def test_another_prs_green_runs_on_the_same_head_do_not_count(self):
+    fake = FakeGh()
+    self.sync(fake)
+    since = bp_sync.checks_record(self.body(fake))[2]
+    other = [{"name": n, "bucket": "pass", "event": "pull_request", "startedAt": "2026-12-21T09:00:00Z"} for n in bp_sync.REQUIRED]
+    mine = [{**c, "startedAt": "2026-12-21T10:05:00Z"} for c in other]
+    for checks, result in ((other, "timeout"), (other + mine, "pass")):
+      with mock.patch.object(bp_sync, "gh", FakeGh(head=self.p, checks=checks)), mock.patch.object(bp_sync.time, "sleep"):
+        self.assertEqual(bp_sync.wait_checks("5", self.p, minutes=1, since=since), result)
+
+  def test_a_new_head_on_an_open_pr_counts_only_runs_from_before_the_push(self):
+    old_pin = self.r.commit([self.s], {"up.py": "an older pin\n"})
+    fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5"}, body=f"old\n\n{bp_sync.checks_mark(old_pin, self.i, '')}\n")
+    self.sync(fake, pointer=old_pin)
+    self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, self.NOW))
+    self.assertLess(self.events.index("now"), self.events.index("push"))
+    self.assertFalse(fake.did("pr", "close") or fake.did("pr", "reopen"))  # the push runs the checks
 
   def test_the_body_lists_the_commits_up_to_the_pin_and_never_past_it(self):
     fake = FakeGh()
@@ -251,9 +274,8 @@ class TestSyncJob(SyncCase):
   def test_the_base_moving_under_the_same_head_reopens_the_pr(self):
     old_base = self.r.commit([self.s], {"bp.py": "bp 1\n"})
     fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5"}, body=f"old\n\n{bp_sync.checks_mark(self.p, old_base, '')}\n")
-    with mock.patch.object(bp_sync, "now", lambda: "2026-12-17T10:00:00Z"):
-      self.sync(fake, pointer=self.p)
-    self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, "2026-12-17T10:00:00Z"))
+    self.sync(fake, pointer=self.p)
+    self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, self.NOW))
     close, reopen = fake.did("pr", "close", "5"), fake.did("pr", "reopen", "5")
     self.assertTrue(close and reopen)
     self.assertLess(fake.calls.index(close[0]), fake.calls.index(reopen[0]))
@@ -742,11 +764,12 @@ class TestChecksRecord(unittest.TestCase):
     self.assertEqual(bp_sync.checks_record(f"{body.rstrip()}\n\n{bp_sync.checks_mark(self.H, self.I, '')}\n"), (self.H, self.I, ""))
 
   def test_which_runs_count(self):
+    """(old body, head, base, the time before the push, the PR exists, the head was pushed this run) -> (since, rerun)"""
     mark = bp_sync.checks_mark(self.H, self.I, "2026-12-16T09:00:00Z")
-    self.assertEqual(bp_sync.checks_since("", self.H, self.I, "NOW"), ("", False))  # a new PR
-    self.assertEqual(bp_sync.checks_since(mark, self.J, self.I, "NOW"), ("", False))  # a new head
-    self.assertEqual(bp_sync.checks_since(mark, self.H, self.I, "NOW"), ("2026-12-16T09:00:00Z", False))  # nothing moved
-    self.assertEqual(bp_sync.checks_since(mark, self.H, self.J, "NOW"), ("NOW", True))  # the base moved: run again
+    self.assertEqual(bp_sync.checks_since("", self.H, self.I, "NOW", False, True), ("NOW", False))  # a new PR: runs from its open
+    self.assertEqual(bp_sync.checks_since(mark, self.J, self.I, "NOW", True, True), ("NOW", False))  # a new head: runs from its push
+    self.assertEqual(bp_sync.checks_since(mark, self.H, self.I, "NOW", True, False), ("2026-12-16T09:00:00Z", False))  # nothing moved
+    self.assertEqual(bp_sync.checks_since(mark, self.H, self.J, "NOW", True, False), ("NOW", True))  # the base moved: run again
 
 
 class TestMergeStep(unittest.TestCase):

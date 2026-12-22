@@ -276,10 +276,13 @@ def checks_record(body: str) -> tuple[str, str, str] | None:
   return (m[1], m[2], "" if m[3] == "-" else m[3]) if m else None
 
 
-def checks_since(old_body: str, head: str, integration: str, now: str) -> tuple[str, bool]:
-  """Which of the head's check runs count against this target commit, and whether CI must run again first. A new head (or a
-  new PR) gets its runs from the push or the open, against the base of that moment: all of them count. The same head on a base
-  that moved since its runs were recorded must run again: only runs started from now count."""
+def checks_since(old_body: str, head: str, integration: str, now: str, exists: bool, pushed: bool) -> tuple[str, bool]:
+  """Which of the head's check runs count against this target commit, and whether CI must run again first. now: taken before
+  this run pushed the head or opened the PR. Runs are matched by commit, so a new PR or a new head counts only the runs from now
+  on, which its open or the push starts: never another PR's runs on the same commit (a proof run's, say). The same head on a
+  base that moved since its runs were recorded must run again: only runs started from now count."""
+  if not exists or pushed:
+    return now, False
   rec = checks_record(old_body)
   if not rec or rec[0] != head:
     return "", False
@@ -361,12 +364,13 @@ def merged_before(t: Target, head: str) -> bool:
                     "--json", "headRefOid,isCrossRepository", "-q", "map(select(.isCrossRepository | not)) | .[].headRefOid").split()
 
 
-def upsert_pr(t: Target, title: str, body: str, head: str, integration: str) -> str:
+def upsert_pr(t: Target, title: str, body: str, head: str, integration: str, started: str, pushed: bool) -> str:
   """Open or update the sync PR, with the checks record for its head and base. When the target moved under an unchanged head,
-  the PR is closed and reopened, so CI runs again against the current base: the job merges only on checks from this base."""
+  the PR is closed and reopened, so CI runs again against the current base: the job merges only on checks from this base.
+  started: the time before this run pushed the head (pushed) or looked for the PR."""
   pr = open_pr(t.pointer, t.name)
   old = gh("pr", "view", pr, "-R", REPO, "--json", "body", "-q", ".body") if pr else ""
-  since, rerun = checks_since(old, head, integration, now())
+  since, rerun = checks_since(old, head, integration, started, bool(pr), pushed)
   body = f"{body.rstrip()}\n\n{checks_mark(head, integration, since)}\n"
   if not pr:
     return gh("pr", "create", "-R", REPO, "--head", t.pointer, "--base", t.name, "--title", title, "--body", body).rsplit("/", 1)[-1]
@@ -501,6 +505,7 @@ def sync(git: Git | None = None) -> int:
     return 0
 
   old = remote_branch(git, t.pointer)
+  started = now()  # before the push and the PR's open: only check runs from then on count
   if old != pin:
     push_branch(git, t.pointer, pin, old)
   pl = plan(git, integration, pin, tip, branch)
@@ -520,7 +525,7 @@ def sync(git: Git | None = None) -> int:
               + f"(`{pin[:8]}`) and must not be merged as is: `{t.name}` must never get a commit past the pin. Redo it with "
               + f"`git merge --no-ff {pin}`, not upstream's `master`.")
   sync_pr = upsert_pr(t, f"sync: sunnypilot's panda pin {pin[:8]} into {t.name}", pr_body(replace(summary, resolve_pr=resolve_pr), t),
-                      pin, integration)
+                      pin, integration, started, old != pin)
   # waits for a person: a conflict, or a resolve branch nobody has opened a PR for
   set_label(sync_pr, CONFLICT, bool(pl.conflicts) or (pl.hand and not resolve_pr))
   if not sync_merges:
