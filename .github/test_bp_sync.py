@@ -249,7 +249,7 @@ class TestSyncJob(SyncCase):
                              "--add-assignee", "alice", "--add-assignee", "bob"))
     self.assertEqual(json.loads(out["review"])["conflicts"], ["shared.py"])
     body = self.body(fake)
-    self.assertRegex(body, r"### Conflicts\n- shared.py")
+    self.assertRegex(body, r"### Conflicts\n- `shared.py`")
     self.assertIn(f"git merge --no-ff {self.p}", body)
     self.assertIn("git checkout -B sync/resolve-bp-panda origin/bp-panda", body)
 
@@ -978,6 +978,20 @@ class TestBody(unittest.TestCase):
     text = self.body(conflicts=["board/main.c"], overlap=["board/safety.h"], resolve_pr="12", hand=True, behind=2, merge=True)
     self.assertRegex(text, "Merge commit only")
     self.assertNotRegex(text.lower(), r"\bdrive")
+
+  def test_file_names_are_code_so_none_renders_as_a_mention(self):
+    text = self.body(conflicts=["board/@someone.c"], overlap=["python/@team/x.py"])
+    self.assertIn("- `board/@someone.c`", text)
+    self.assertIn("- `python/@team/x.py`", text)
+    self.assertEqual(re.findall(r"(?<!`board/)(?<!`python/)@(?:someone|team)", text), [])
+
+  def test_an_unusual_file_name_is_counted_not_printed(self):
+    bad = "a`b\n@someone ## x.c"
+    text = self.body(conflicts=["a.c", bad], overlap=[bad])
+    self.assertNotIn(bad, text)
+    self.assertNotIn("@someone", text)
+    self.assertIn("- `a.c`", text)
+    self.assertIn("- 1 file with an unusual name, not shown", text)
 
   def test_backticks_in_a_subject_cannot_end_the_commit_list(self):
     text = self.body(commits=["aaaaaaa a ``` b"])

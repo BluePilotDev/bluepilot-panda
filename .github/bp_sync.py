@@ -213,6 +213,14 @@ class Summary:
   merge: bool = False  # the job merges this PR on green
 
 
+def listed(files: list[str]) -> list[str]:
+  """File names come from upstream: each as code, so an @ in one never renders as a mention; one that isn't plain (a backtick
+  or a line break could end the code) is only counted."""
+  odd = sum(not plain_name(f) for f in files)
+  return [f"- `{f}`" for f in files if plain_name(f)] + ([f"- {count(odd)} with {'an unusual name' if odd == 1 else 'unusual names'}, not shown"]
+                                                        if odd else [])
+
+
 def pr_body(s: Summary, t: Target) -> str:
   rows = [f"| ❌ | Conflicts | {count(len(s.conflicts))}, listed below: resolve them by hand on `{t.resolve}` (how: below) |"
           if s.conflicts else "| ✅ | Conflicts | none |",
@@ -256,8 +264,8 @@ def pr_body(s: Summary, t: Target) -> str:
     *how,
     # in a code block: GitHub acts on neither "Fixes #N" nor @mentions in upstream's subjects there
     "", "### Upstream commits", f"{fence}text", *s.commits, *more, fence,
-    *(["", "### Conflicts", *[f"- {c}" for c in s.conflicts]] if s.conflicts else []),
-    *(["", "### Files both sides changed", *[f"- {f}" for f in s.overlap]] if s.overlap else []),
+    *(["", "### Conflicts", *listed(s.conflicts)] if s.conflicts else []),
+    *(["", "### Files both sides changed", *listed(s.overlap)] if s.overlap else []),
     "",
   ])
 
