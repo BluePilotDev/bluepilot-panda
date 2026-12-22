@@ -280,6 +280,18 @@ class TestSyncJob(SyncCase):
     self.assertTrue(close and reopen)
     self.assertLess(fake.calls.index(close[0]), fake.calls.index(reopen[0]))
 
+  def test_an_open_pr_without_a_readable_record_runs_its_checks_again(self):
+    old_base = self.r.commit([self.s], {"bp.py": "bp 1\n"})
+    edited = f"old\n\n{bp_sync.checks_mark(self.p, old_base, '')}\nsomeone's note under the record\n"
+    for body in (edited, "no record at all"):
+      with self.subTest(body=body):
+        self.events.clear()
+        fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5"}, body=body)
+        self.sync(fake, pointer=self.p)
+        self.assertEqual(bp_sync.checks_record(self.body(fake)), (self.p, self.i, self.NOW))
+        close, reopen = fake.did("pr", "close", "5"), fake.did("pr", "reopen", "5")
+        self.assertTrue(close and reopen)
+
   def test_nothing_moved_keeps_the_record_and_reruns_nothing(self):
     fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5"}, body=f"old\n\n{bp_sync.checks_mark(self.p, self.i, '2026-12-16T09:00:00Z')}\n")
     self.sync(fake, pointer=self.p)
@@ -770,6 +782,8 @@ class TestChecksRecord(unittest.TestCase):
     self.assertEqual(bp_sync.checks_since(mark, self.J, self.I, "NOW", True, True), ("NOW", False))  # a new head: runs from its push
     self.assertEqual(bp_sync.checks_since(mark, self.H, self.I, "NOW", True, False), ("2026-12-16T09:00:00Z", False))  # nothing moved
     self.assertEqual(bp_sync.checks_since(mark, self.H, self.J, "NOW", True, False), ("NOW", True))  # the base moved: run again
+    for body in ("", f"{mark}\nedited", bp_sync.checks_mark(self.J, self.I, "")):  # no readable record, or another head's
+      self.assertEqual(bp_sync.checks_since(body, self.H, self.I, "NOW", True, False), ("NOW", True))
 
 
 class TestMergeStep(unittest.TestCase):

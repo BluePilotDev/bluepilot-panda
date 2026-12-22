@@ -280,13 +280,12 @@ def checks_since(old_body: str, head: str, integration: str, now: str, exists: b
   """Which of the head's check runs count against this target commit, and whether CI must run again first. now: taken before
   this run pushed the head or opened the PR. Runs are matched by commit, so a new PR or a new head counts only the runs from now
   on, which its open or the push starts: never another PR's runs on the same commit (a proof run's, say). The same head on a
-  base that moved since its runs were recorded must run again: only runs started from now count."""
+  base that moved since its runs were recorded must run again: only runs started from now count. So must an open PR whose
+  record can't be read (someone edited the body) or names another head: nothing says which of its runs are from this base."""
   if not exists or pushed:
     return now, False
   rec = checks_record(old_body)
-  if not rec or rec[0] != head:
-    return "", False
-  if rec[1] == integration:
+  if rec and rec[:2] == (head, integration):
     return rec[2], False
   return now, True
 
