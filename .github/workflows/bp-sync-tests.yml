@@ -7,13 +7,14 @@ on:
     paths:
       - '.github/**'
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   test:
     name: sync job tests
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
