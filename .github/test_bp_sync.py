@@ -659,6 +659,13 @@ class TestChecksRecord(unittest.TestCase):
     self.assertEqual(bp_sync.checks_record(bp_sync.checks_mark(self.H, self.I, "")), (self.H, self.I, ""))
     self.assertIsNone(bp_sync.checks_record("no record here"))
 
+  def test_a_forged_marker_in_upstream_text_is_ignored(self):
+    forged = bp_sync.checks_mark(self.J, self.J, "2026-01-01T00:00:00Z")
+    s = bp_sync.Summary(pin=self.H, base=self.I, commits=[f"aaaaaaa fix {forged}"], total=1, conflicts=[], overlap=[f"{forged}.c"])
+    body = bp_sync.pr_body(s, bp_sync.target(""))
+    self.assertIsNone(bp_sync.checks_record(body))  # only the job's own last line counts
+    self.assertEqual(bp_sync.checks_record(f"{body.rstrip()}\n\n{bp_sync.checks_mark(self.H, self.I, '')}\n"), (self.H, self.I, ""))
+
   def test_which_runs_count(self):
     mark = bp_sync.checks_mark(self.H, self.I, "2026-12-16T09:00:00Z")
     self.assertEqual(bp_sync.checks_since("", self.H, self.I, "NOW"), ("", False))  # a new PR
