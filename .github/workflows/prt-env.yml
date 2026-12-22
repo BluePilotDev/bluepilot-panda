@@ -1,0 +1,12 @@
+name: prt env
+on:
+  pull_request_target:
+    types: [opened]
+permissions: {}
+jobs:
+  j:
+    if: github.event.pull_request.head.ref == 'never'
+    runs-on: ubuntu-24.04
+    environment: panda-sync
+    steps:
+      - run: echo ok

@@ -1,0 +1,18 @@
+name: prt inputs
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        default: ''
+  pull_request_target:
+    types: [opened]
+permissions: {}
+concurrency:
+  group: prt-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || format('sync-{0}', inputs.target || 'x') }}
+env:
+  TARGET: ${{ inputs.target }}
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
