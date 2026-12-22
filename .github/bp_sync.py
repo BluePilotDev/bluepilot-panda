@@ -406,6 +406,18 @@ def bot_reviews(pr: str) -> list[dict]:
   return bot_notes(pr, MARK)
 
 
+def keep_note(pr: str, mark: str, text: str) -> None:
+  """One note of a kind on a PR, while it applies: posted once, edited when its text changes, deleted once text is empty."""
+  old = bot_notes(pr, mark)
+  note = f"{mark}\n{text}"
+  if text and not old:
+    gh("pr", "comment", pr, "-R", REPO, "--body", note)
+  elif text and old[0]["body"] != note:
+    gh("api", "-X", "PATCH", f"repos/{REPO}/issues/comments/{old[0]['id']}", "-f", f"body={note}")
+  for c in old if not text else old[1:]:
+    gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c['id']}")
+
+
 def say_hold(pr: str, why: str) -> None:
   """Say once in a comment why the PR is held: a new comment only when the reason differs from the last one said."""
   note = (f"{HOLD_NOTE}\nHeld: {why}. The job won't merge this PR on its own; the checks still run. To release it, merge it by hand "
@@ -498,17 +510,12 @@ def sync(git: Git | None = None) -> int:
 
   resolve_pr = open_pr(t.resolve, t.name) if branch else ""
   if resolve_pr:
-    # one note on the hand resolve PR while it is behind the pin; it goes once the PR has caught up
-    old_notes = [c["id"] for c in map(json.loads, gh("api", f"repos/{REPO}/issues/{resolve_pr}/comments", "--paginate", "-q", ".[] | @json").splitlines())
-                 if c["user"]["login"] == BOT_LOGIN and c["body"].startswith("<!-- sync-behind -->")]
-    note = (f"<!-- sync-behind -->\nThis hand resolve is {commits(pl.behind)} behind the pin (`{pin[:8]}`). The sync job leaves it "
-            + "alone and never merges it: it stays mergeable (a merge commit), and what it lacks comes in the next sync.")
-    if pl.behind and old_notes:
-      gh("api", "-X", "PATCH", f"repos/{REPO}/issues/comments/{old_notes[0]}", "-f", f"body={note}")
-    elif pl.behind:
-      gh("pr", "comment", resolve_pr, "-R", REPO, "--body", note)
-    for c in old_notes if not pl.behind else []:
-      gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c}")
+    keep_note(resolve_pr, "<!-- sync-behind -->", "" if not pl.behind else f"This hand resolve is {commits(pl.behind)} behind the pin (`{pin[:8]}`). "
+              + "The sync job leaves it alone and never merges it: it stays mergeable (a merge commit), and what it lacks comes in "
+              + "the next sync.")
+    keep_note(resolve_pr, "<!-- sync-past -->", "" if not pl.past else f"❌ This hand resolve holds {commits(pl.past)} of upstream's past the pin "
+              + f"(`{pin[:8]}`) and must not be merged as is: `{t.name}` must never get a commit past the pin. Redo it with "
+              + f"`git merge --no-ff {pin}`, not upstream's `master`.")
   sync_pr = upsert_pr(t, f"sync: sunnypilot's panda pin {pin[:8]} into {t.name}", pr_body(replace(summary, resolve_pr=resolve_pr), t),
                       pin, integration)
   # waits for a person: a conflict, or a resolve branch nobody has opened a PR for

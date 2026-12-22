@@ -353,6 +353,32 @@ class TestResolve(SyncCase):
     self.sync(fine, self.hand_branch())
     self.assertNotIn("past the pin `", self.body(fine))
 
+  def past_notes(self, fake: FakeGh) -> list[str]:
+    return [c[-1] for c in fake.did("pr", "comment", "6") if c[-1].startswith("<!-- sync-past -->")]
+
+  def test_a_resolve_past_the_pin_gets_one_note_on_its_own_pr(self):
+    self.conflict()
+    hand = self.hand_branch(up=self.u)
+    fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5", "sync/resolve-bp-panda": "6"})
+    self.sync(fake, hand)
+    notes = self.past_notes(fake)
+    self.assertEqual(len(notes), 1)
+    self.assertRegex(notes[0], "1 commit of upstream's past the pin")
+    self.assertRegex(notes[0], "must not be merged as is")
+    bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": notes[0], "id": 31}
+    again = FakeGh(open_prs={"sync/sunnypilot-pin": "5", "sync/resolve-bp-panda": "6"}, comments={"6": [bot]})
+    self.sync(again, hand)
+    self.assertEqual(self.past_notes(again), [])  # said once
+    self.assertFalse(again.did("api", "-X", "DELETE") or again.did("api", "-X", "PATCH"))
+
+  def test_the_past_pin_note_goes_once_the_resolve_is_redone(self):
+    self.conflict()
+    bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": "<!-- sync-past -->\nold", "id": 31}
+    fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5", "sync/resolve-bp-panda": "6"}, comments={"6": [bot]})
+    self.sync(fake, self.hand_branch())
+    self.assertEqual(fake.did("api", "-X", "DELETE"), [("api", "-X", "DELETE", f"repos/{bp_sync.REPO}/issues/comments/31")])
+    self.assertEqual(self.past_notes(fake), [])
+
   def test_a_hand_branch_without_a_pr_waits_for_a_person(self):
     self.p = self.r.commit([self.p], {"up.py": "up 2\n"})  # the pin moves on, cleanly: only the branch makes it wait
     self.u = self.p
