@@ -150,6 +150,22 @@ class TestNothingToDo(SyncCase):
     self.assertFalse(fake.did("pr", "create") or fake.did("pr", "edit") or self.pushed)
     self.assertEqual(self.mirror_moved, [self.u])  # master still follows upstream's tip
 
+  def test_an_open_sync_pr_at_an_old_pin_is_closed_when_bp_panda_has_the_pin(self):
+    self.i = self.r.commit([self.i, self.p], {})
+    old_pin = self.u  # the pin moved back to one bp-panda has: merging the old one would put bp-panda past the pin
+    fake = FakeGh(open_prs={"sync/sunnypilot-pin": "5"})
+    self.assertEqual(self.sync(fake, pointer=old_pin), {})
+    close = fake.did("pr", "close", "5")
+    self.assertEqual(len(close), 1)
+    self.assertIn(self.p[:8], close[0][close[0].index("--comment") + 1])
+    self.assertFalse(fake.did("pr", "merge") or self.pushed)
+
+  def test_without_an_open_sync_pr_nothing_is_closed(self):
+    self.i = self.r.commit([self.i, self.p], {})
+    fake = FakeGh()
+    self.sync(fake)
+    self.assertFalse(fake.did("pr", "close"))
+
   def test_bp_panda_past_the_pin_opens_nothing(self):
     self.i = self.r.commit([self.i, self.u], {})
     fake = FakeGh()

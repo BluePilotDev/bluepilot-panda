@@ -479,6 +479,10 @@ def sync(git: Git | None = None) -> int:
     branch = None
   if git.is_ancestor(pin, integration):
     print(f"{t.name} already contains the pin {pin}")
+    stale = open_pr(t.pointer, t.name)  # still open at an older pin: merging it now could put the target past the pin
+    if stale:
+      gh("pr", "close", stale, "-R", REPO, "--comment", f"Closed by the sync job: `{t.name}` already has the pin `{pin[:8]}`, and this PR's "
+         + "head is not it. Don't merge it by hand.")
     return 0
 
   old = remote_branch(git, t.pointer)
