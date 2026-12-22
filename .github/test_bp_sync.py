@@ -606,6 +606,14 @@ class TestReviewPrompt(unittest.TestCase):
     self.assertRegex(text, "1 file with an unusual name not shown")
     self.assertTrue(incomplete)
 
+  def test_a_listed_file_that_neither_side_changed_marks_the_review_incomplete(self):
+    i = self.r.commit([self.s], {"shared.py": "bp\n"})
+    u = self.r.commit([self.s], {"shared.py": "up\n"})
+    _, incomplete = bp_sync.review_prompt(self.git, "P", {**bp_sync.review_inputs(self.git, i, u), "files": ["shared.py", "other.py"]})
+    self.assertTrue(incomplete)
+    _, incomplete = bp_sync.review_prompt(self.git, "P", {**bp_sync.review_inputs(self.git, i, u), "files": ["shared.py"]})
+    self.assertFalse(incomplete)
+
   def test_a_name_is_never_pathspec_magic(self):
     u = self.r.commit([self.s], {"other.py": "up\n"})
     for name in ("*.py", ":(top)other.py", "[ot]ther.py"):
@@ -640,6 +648,13 @@ class TestPost(unittest.TestCase):
         self.assertEqual(body.splitlines()[0], bp_sync.marker("a" * 40, "b" * 40, True))
         self.assertTrue(body.rstrip().endswith(bp_sync.INCOMPLETE))
         self.assertRegex(bp_sync.hold_reason(True, body), "incomplete")
+
+  def test_review_of_finds_either_kind(self):
+    for incomplete in (False, True):
+      bot = {"user": {"login": bp_sync.BOT_LOGIN}, "body": f"{bp_sync.marker('a' * 40, 'b' * 40, incomplete)}\nx", "id": 1}
+      with self.subTest(incomplete=incomplete), mock.patch.object(bp_sync, "gh", FakeGh(comments={"5": [bot]})):
+        self.assertIsNotNone(bp_sync.review_of("5", "a" * 40, "b" * 40))
+        self.assertIsNone(bp_sync.review_of("5", "a" * 40, "c" * 40))
 
   def test_the_newest_review_of_a_head_and_base_is_the_one_that_counts(self):
     def bot(text: str, i: int, login: str = bp_sync.BOT_LOGIN) -> dict:
