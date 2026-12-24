@@ -27,7 +27,7 @@ name: upstream sync
 
 on:
   schedule:
-    - cron: '37 9 * * *'  # daily, 09:37 UTC: after ford-op/bp-sunnypilot's nightly sync and its publish to bp-sunnypilot
+    - cron: '37 9 * * *'  # daily, 09:37 UTC: after BluePilotDev/bp-sunnypilot's nightly sync and its publish to bp-sunnypilot
   workflow_dispatch:
     inputs:
       target:
